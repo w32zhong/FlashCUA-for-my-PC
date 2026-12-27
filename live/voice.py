@@ -94,7 +94,6 @@ class VoiceListener:
         self._model_lock = threading.Lock()
         self._running = threading.Event()
         self._proc = None
-        self._thread = None
 
     @property
     def active(self):
@@ -129,9 +128,9 @@ class VoiceListener:
     def start(self):
         if self._running.is_set():
             return
+        self._running = threading.Event()  # (one for each start: a listener that was turned off stays off)
         self._running.set()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
+        threading.Thread(target=self._loop, args=(self._running,), daemon=True).start()
 
     def stop(self):
         self._running.clear()
@@ -156,7 +155,9 @@ class VoiceListener:
         }
         if self.language:
             kwargs["language"] = self.language
-        segments, _ = model.transcribe(audio_f32, **kwargs)
+        segments, info = model.transcribe(audio_f32, **kwargs)
+        if not self.language and info.language not in ("zh", "yue", "en"):  # noise: Whisper makes it a sentence in some other language
+            return "", 0.0
         pieces = []
         for seg in segments:
             if seg.no_speech_prob < 0.65:
@@ -165,15 +166,15 @@ class VoiceListener:
         ms = (time.perf_counter() - t0) * 1e3
         return text, ms
 
-    def _loop(self):
+    def _loop(self, running):
         try:
             model = self._ensure_model()
         except Exception as exc:
-            self._running.clear()
+            running.clear()
             self.on_status("error", f"Voice unavailable: {exc}")
             return
 
-        if not self._running.is_set():
+        if not running.is_set():
             return
 
         try:
@@ -190,7 +191,7 @@ class VoiceListener:
             )
             self._proc = proc
         except Exception as exc:
-            self._running.clear()
+            running.clear()
             self.on_status("error", f"Mic failed: {exc}")
             return
 
@@ -205,9 +206,10 @@ class VoiceListener:
         ring = []
         buf = []
         emit_tick = 0
+        problem = "Microphone stopped. Click Mic to start it again."
 
         try:
-            while self._running.is_set():
+            while running.is_set():
                 raw = proc.stdout.read(CHUNK_BYTES)
                 if not raw or len(raw) < CHUNK_BYTES:
                     break
@@ -249,17 +251,15 @@ class VoiceListener:
                         buf.clear()
                         if speech_ms >= MIN_SPEECH_MS:
                             self.on_status("transcribing", "Transcribing…")
-                            try:
-                                text, ms = self._transcribe(model, audio)
-                            except Exception as exc:
-                                self.on_status("error", f"ASR error: {exc}")
-                                text, ms = "", 0.0
+                            text, ms = self._transcribe(model, audio)
                             cleaned = text.strip().lower().strip(" .!?。！？，,")
-                            if text and cleaned not in _HALLUCINATIONS and (len(cleaned) >= 2 or _has_cjk(cleaned)):
+                            if text and running.is_set() and cleaned not in _HALLUCINATIONS and (len(cleaned) >= 2 or _has_cjk(cleaned)):
                                 is_stop = cleaned in _STOP_PHRASES
                                 self.on_sentence(text, ms, is_stop)
-                        if self._running.is_set():
+                        if running.is_set():
                             self.on_status("listening", f"Listening ({default_mic_name()})")
+        except Exception as exc:
+            problem = f"Voice error: {exc}"
         finally:
             try:
                 proc.terminate()
@@ -269,3 +269,6 @@ class VoiceListener:
             if self._proc is proc:
                 self._proc = None
             self.on_level(0.0, False)
+            if running.is_set():  # nobody turned it off
+                running.clear()
+                self.on_status("error", problem)

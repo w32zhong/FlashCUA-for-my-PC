@@ -6,8 +6,10 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal, QObject
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QShortcut
@@ -115,8 +117,7 @@ class LiveController:
         self.units = None
         self.rtt = None
         self.effort = "low"
-        self.working = False
-        self.stop_event = threading.Event()
+        self.run = None  # the newest task; what belongs to one task is kept there
         self.kick = threading.Event()
         self.resync = False
         self.acted = 0
@@ -127,25 +128,22 @@ class LiveController:
         self.base_frame = wire.NONE
         self.t0 = time.perf_counter()
         self.wall0 = time.time()
-        self.out_dir = None
-        self.ev_file = None
         self.ev_lock = threading.Lock()
-        self.saver = None
-        self.stats = {}
-        self.current_task = ""
-        self.last_replay = None
         self.self_escape_until = 0.0
-        self.task_thread = None
         self.esc_thread = threading.Thread(target=self._watch_escape, daemon=True)
         self.esc_thread.start()
+
+    @property
+    def working(self):
+        return self.run is not None and self.run.result is None
 
     def ms(self, t=None):
         return ((time.perf_counter() if t is None else t) - self.t0) * 1e3
 
     def _log(self, kind, **kw):
         with self.ev_lock:
-            if self.ev_file is not None:
-                self.ev_file.write(json.dumps({"t": round(self.ms(), 2), "kind": kind, **kw}, default=str) + "\n")
+            if self.run and self.run.log:
+                self.run.log.write(json.dumps({"t": round(self.ms(), 2), "kind": kind, **kw}, default=str) + "\n")
 
     def _watch_escape(self):
         from Xlib import XK, display as xd
@@ -215,11 +213,11 @@ class LiveController:
                     ["ssh", "-o", "BatchMode=yes", SERVER_HOST, SERVER_START],
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=60,
                     check=True,
                 )
             except Exception as exc:
-                self.bridge.server_state.emit("offline", f"Failed to start GPU: {exc}")
+                self.bridge.server_state.emit("offline", f"Failed to start GPU: {getattr(exc, 'stderr', None) or exc}".strip())
                 return
             for _ in range(150):
                 time.sleep(2)
@@ -264,7 +262,9 @@ class LiveController:
 
     def reset_session(self):
         self.stop_task("Session cleared")
-        self._close_link()
+        self.link_closed.set()
+        if self.run is None or self.run.over.is_set():  # (else the task closes it once it no longer uses it)
+            self._close_link()
 
     def _close_link(self):
         with self.lock:
@@ -290,17 +290,13 @@ class LiveController:
 
     def _ensure_connected(self):
         if self.link is not None and not self.link_closed.is_set():
-            return True
+            return
         self._close_link()
         self.relay, self.key = read_endpoint()
         if self.key:
             os.environ["LIVE_KEY"] = self.key
         self.bridge.status_changed.emit("connecting", "Connecting to yetiarch…")
-        try:
-            link = self.net.connect(self.relay)
-        except ConnectionError as exc:
-            self.bridge.status_changed.emit("offline", f"Cannot connect: {exc}")
-            return False
+        link = self.net.connect(self.relay)
         self.t0 = time.perf_counter()
         self.wall0 = time.time()
         self.link = link
@@ -337,10 +333,8 @@ class LiveController:
         while self.units is None and time.perf_counter() < deadline and not self.link_closed.is_set():
             time.sleep(0.01)
         if self.units is None:
-            self._close_link()
-            self.bridge.status_changed.emit("offline", "Server is still loading or did not answer")
-            return False
-        return True
+            self.link_closed.set()
+            raise ConnectionError("the server is still loading or did not answer")
 
     def _receive_loop(self, link):
         while not self.link_closed.is_set() and self.link is link:
@@ -382,6 +376,10 @@ class LiveController:
             elif "turn" in d:
                 tu = d["turn"]
                 self._log("turn", **tu)
+                run, end = self.run, cli.ending(tu.get("text", ""))
+                run.heard += len(tu.get("heard") or ())
+                if end:  # (after the steps before it; not if a sentence came that it had not heard: that one is answered next)
+                    self.hands.run(("event", "noop", [], []), lambda _, run=run, end=end: run.heard >= len(run.say) and self._finish_task(*end))
                 lat = ""
                 if tu.get("end") and tu.get("got"):
                     lat = f"{tu['end'] - tu['got']:.0f} ms"
@@ -390,16 +388,15 @@ class LiveController:
                 self.resync = True
                 self._log("resync", **d)
             elif "error" in d:
-                self.bridge.status_changed.emit("offline", str(d["error"]))
-                self.stop_event.set()
+                self._finish_task("error", str(d["error"]))
                 break
         if self.link is link:
             self.link_closed.set()
-            if self.working:
-                self._finish_task("disconnected", "Lost connection to server")
+            self.kick.set()
 
     def _on_act(self, n, frame, fin, text, t):
-        if not self.working or n < self.order:
+        run = self.run
+        if run.result is not None or self.link_closed.is_set() or n < self.order:
             return
         a = self.acts.get(n)
         if a is None:
@@ -419,12 +416,12 @@ class LiveController:
             a["text"] = text
             self.bridge.action_update.emit(short_action(text), "")
             for s in new:
-                if a["bad"] or not self.working:
+                if a["bad"] or run.result is not None:
                     continue
                 err = problem(s)
                 if err:
                     a["bad"] = True
-                    self.stats["errors"] += 1
+                    run.stats["errors"] += 1
                     if self.link:
                         self.link.send(wire.CTRL, wire.ctrl(error=err, act=n))
                     self._log("error", act=n, error=err, step=s)
@@ -433,7 +430,7 @@ class LiveController:
                     self.self_escape_until = time.perf_counter() + 0.35
                 rec = {"step": list(s), "got": round(t, 2)}
                 a["steps"].append(rec)
-                self.stats["steps"] += 1
+                run.stats["steps"] += 1
                 self.hands.run(s, lambda done, error=None, n=n, rec=rec: self._did(n, rec, done, error))
         if fin and not a["final"]:
             a["final"] = True
@@ -448,7 +445,7 @@ class LiveController:
         rec["done"] = round(self.ms(done), 2)
         if error:
             rec["error"] = error
-            self.stats["errors"] += 1
+            self.run.stats["errors"] += 1
             if self.link:
                 try:
                     self.link.send(wire.CTRL, wire.ctrl(error=error, act=n))
@@ -463,109 +460,106 @@ class LiveController:
 
     def _carried(self, k, done):
         self.acted = k
-        a = self.acts.pop(k, None) or {}
+        self.acts.pop(k, None)
         self._log("carried", act=k, done=round(self.ms(done), 2))
         self.kick.set()
-        end = cli.ending(a.get("text", ""))
-        if end and self.working:
-            self._finish_task(end[0], end[1])
 
     def start_task(self, task, effort):
+        task = task.strip()
         if self.working:
-            return
-        if effort != self.effort:
-            self.effort = effort
-            self._close_link()
-        self.current_task = task.strip()
-        if not self.current_task:
-            return
-        self.working = True
-        self.stop_event.clear()
-        self.kick.clear()
-        self.task_thread = threading.Thread(target=self._run_task, args=(self.current_task,), daemon=True)
-        self.task_thread.start()
+            self.send_say(task)
+        elif task:
+            before = self.run
+            self.run = SimpleNamespace(
+                say=[task], heard=0, result=None, over=threading.Event(), log=None,
+                stats={"frames": 0, "changed": 0, "bytes": 0, "skipped": 0, "steps": 0, "errors": 0},
+            )
+            threading.Thread(target=self._run_task, args=(self.run, before, effort), daemon=True).start()
 
     def stop_task(self, reason="Stopped"):
-        if not self.working:
-            return
-        self.hands.drop()
-        self._finish_task("stopped", reason, reset_after=True)
+        self._finish_task("stopped", reason)
 
     def send_say(self, text):
         text = text.strip()
         if not text or not self.working:
             return False
-        link = self.link
-        if link is None or self.link_closed.is_set():
-            return False
-        try:
-            link.send(wire.SAY, wire.say(self.ms(), text))
-            self._log("say", text=text)
-            return True
-        except Exception:
-            return False
-
-    def _finish_task(self, status, text, reset_after=False):
-        if not self.working:
-            return
-        self.working = False
-        self.stop_event.set()
+        self.run.say.append(text)  # (sent by the task, in order, once it is connected)
         self.kick.set()
+        return True
+
+    def _finish_task(self, status, text, run=None):
+        """The first to say how a task ended decides it. Unless the model ended it, its session ends with it and nothing more of it is carried out."""
+        run = run or self.run
+        with self.lock:
+            if run is None or run.result is not None:
+                return
+            run.result = (status, text)
         if status not in ENDINGS:
+            self.link_closed.set()
             self.hands.drop()
-            if self.link:
-                try:
-                    self.link.send(wire.CTRL, wire.ctrl(stop=True))
-                except Exception:
-                    pass
-        self._result = (status, text, reset_after)
+            try:
+                self.link.send(wire.CTRL, wire.ctrl(stop=True))
+            except Exception:
+                pass
+        self.kick.set()
 
     def _save_frame(self, out_dir, n, pixels):
         from PIL import Image
         Image.fromarray(pixels).save(out_dir / "frames" / f"{n:06d}.jpg", quality=82)
 
-    def _run_task(self, task):
-        self._result = None
-        if not self._ensure_connected():
-            self.working = False
-            self.bridge.task_finished.emit("error", "Server unavailable — start GPU first", "")
-            return
+    def _run_task(self, run, before, effort):
+        time.sleep(0.12)  # (the window the user was in gets its focus back first)
+        if before:
+            before.over.wait()  # (they share the connection; its replay may still be being written)
+        try:
+            if run.result is None:
+                self._play(run, effort)
+            self._finish_task("disconnected", "Lost connection to server", run)
+        except ConnectionError as exc:
+            self._finish_task("disconnected", str(exc), run)
+        except Exception as exc:
+            traceback.print_exc()
+            self._finish_task("error", repr(exc), run)
+        if self.link_closed.is_set():
+            self._close_link()
+        run.over.set()
+        replay = ""
+        try:
+            if run.log:
+                replay = self._save_replay(run)
+        except Exception:
+            traceback.print_exc()
+        self.bridge.task_finished.emit(*run.result, replay)
 
-        out_dir = ROOT / "site/cli" / f"{time.strftime('%Y%m%d-%H%M%S')}-{cli.slug(task)}"
-        (out_dir / "frames").mkdir(parents=True, exist_ok=True)
-        self.out_dir = out_dir
-        self.stats = {"frames": 0, "changed": 0, "bytes": 0, "skipped": 0, "steps": 0, "errors": 0}
-        self.saver = ThreadPoolExecutor(2)
-        with self.ev_lock:
-            self.ev_file = open(out_dir / "events.jsonl", "w")
-        task_t0 = time.perf_counter()
-        self._log("start", task=task, display=self.desk.name, screen=[self.desk.W, self.desk.H], size=list(self.size), wall=time.time())
+    def _play(self, run, effort):
+        """Pictures and sentences up, until the task has ended."""
+        if effort != self.effort:
+            self.effort = effort
+            self._close_link()
+        self._ensure_connected()
         self.bridge.status_changed.emit("working", "Working…")
+        run.t0, run.started, run.stats["units"] = time.perf_counter(), time.strftime("%Y-%m-%d %H:%M:%S"), self.units
+        run.dir = ROOT / "site/cli" / f"{time.strftime('%Y%m%d-%H%M%S')}-{cli.slug(run.say[0])}"
+        while run.dir.exists():
+            run.dir = run.dir.with_name(run.dir.name + "-2")
+        (run.dir / "frames").mkdir(parents=True)
+        run.saver, run.log = ThreadPoolExecutor(2), open(run.dir / "events.jsonl", "w")
+        self._log("start", task=run.say[0], display=self.desk.name, screen=[self.desk.W, self.desk.H], size=list(self.size), wall=time.time())
 
         W, H = self.size
-        nxt = time.perf_counter()
-        said = False
-        deadline = time.perf_counter() + 300.0
-        while not self.stop_event.is_set() and not self.link_closed.is_set():
+        link, sent, nxt = self.link, 0, run.t0
+        while run.result is None and not self.link_closed.is_set():
             if not self.kick.wait(max(0.0, nxt - time.perf_counter())):
                 nxt += 0.1
             self.kick.clear()
-            if self.stop_event.is_set() or self.link_closed.is_set():
+            if time.perf_counter() > run.t0 + 300.0:
+                self._finish_task("timeout", "Timed out after 5 min", run)
+            if run.result is not None or self.link_closed.is_set():
                 break
-            if time.perf_counter() > deadline:
-                self._finish_task("timeout", "Timed out after 5 min", reset_after=True)
-                break
-            link = self.link
-            if link is None:
-                break
-            try:
-                if link.waiting():
-                    self.stats["skipped"] += 1
-                    continue
-                cur, taken = self.desk.look()
-            except Exception as exc:
-                self._finish_task("error", str(exc), reset_after=True)
-                break
+            if link.waiting():
+                run.stats["skipped"] += 1
+                continue
+            cur, taken = self.desk.look()
             tc = self.ms(taken)
             if self.prev_frame is None or self.resync:
                 payload, base, share, self.resync = wire.whole(cur.tobytes()), wire.NONE, 1.0, False
@@ -581,65 +575,46 @@ class LiveController:
                 else (int(p[0] / max(1, self.desk.W - 1) * 999), int(p[1] / max(1, self.desk.H - 1) * 999))
             )
             n = self.frame_n
-            try:
-                link.send(wire.FRAME, wire.frame(n, tc, base, W, H, self.acted, payload, x, y))
-            except ConnectionError:
-                self._finish_task("disconnected", "Server disconnected", reset_after=True)
-                break
-            self.stats["frames"] += 1
-            self.stats["bytes"] += len(payload)
+            link.send(wire.FRAME, wire.frame(n, tc, base, W, H, self.acted, payload, x, y))
+            run.stats["frames"] += 1
+            run.stats["bytes"] += len(payload)
             self._log("frame", n=n, taken=round(tc, 2), bytes=len(payload), changed=round(share, 4), whole=base == wire.NONE, acted=self.acted, pointer=[x, y])
             if share > 0:
-                self.stats["changed"] += 1
-                self.saver.submit(self._save_frame, out_dir, n, cur)
+                run.stats["changed"] += 1
+                run.saver.submit(self._save_frame, run.dir, n, cur)
             self.prev_frame, self.base_frame, self.frame_n = cur, n, n + 1
-            if not said:
-                said = True
-                try:
-                    link.send(wire.SAY, wire.say(self.ms(), task))
-                    self._log("say", text=task)
-                except ConnectionError:
-                    self._finish_task("disconnected", "Server disconnected", reset_after=True)
-                    break
+            while sent < len(run.say):
+                link.send(wire.SAY, wire.say(self.ms(), run.say[sent]))
+                self._log("say", text=run.say[sent])
+                sent += 1
 
-        status, text, reset_after = self._result or ("stopped", "Stopped", True)
-        self.working = False
+    def _save_replay(self, run):
+        """-> the page of the finished task. The next task may already be running: nothing of `self` that changes is used."""
+        status, text = run.result
         time.sleep(0.15)
         try:
-            g = self.desk.grab()
-            if g is not None:
-                g.save(out_dir / "final.png")
+            self.desk.grab().save(run.dir / "final.png")
         except Exception:
             pass
-        if self.saver:
-            self.saver.shutdown(wait=True)
-            self.saver = None
+        run.saver.shutdown(wait=True)
         with self.ev_lock:
-            if self.ev_file:
-                self.ev_file.close()
-                self.ev_file = None
+            run.log.close()
+            run.log = None
         summary = {
-            "task": task,
+            "task": run.say[0],
             "status": status,
             "text": text,
-            "seconds": round(time.perf_counter() - task_t0, 2),
-            "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(task_t0)),
+            "seconds": round(time.perf_counter() - run.t0, 2),
+            "started": run.started,
             "rtt": self.rtt,
-            "units": self.units,
             "screen": [self.desk.W, self.desk.H],
             "size": list(self.size),
-            **self.stats,
-            "dir": str(out_dir),
+            **run.stats,
+            "dir": str(run.dir),
         }
-        (out_dir / "run.json").write_text(json.dumps(summary, indent=1))
-        try:
-            cli.report(out_dir, summary)
-            self.last_replay = str(out_dir / "index.html")
-        except Exception:
-            self.last_replay = None
-        if reset_after:
-            self._close_link()
-        self.bridge.task_finished.emit(status, text, self.last_replay or "")
+        (run.dir / "run.json").write_text(json.dumps(summary, indent=1))
+        cli.report(run.dir, summary)
+        return str(run.dir / "index.html")
 
 
 class PromptInput(QLineEdit):
@@ -1066,6 +1041,7 @@ class FlashCUAPanel(QWidget):
         self.input.setFocus()
 
     def _on_server_state(self, state, msg):
+        news = msg not in self.act_gpu_status.text()  # (asked every 15 s: said once)
         self.act_gpu_status.setText(f"yetiarch Qwen4: {msg}")
         if self.ctrl.working:
             return
@@ -1080,23 +1056,19 @@ class FlashCUAPanel(QWidget):
             self.server_online = False
             self.dot.set_color("#f59e0b")
             self.run_btn.setEnabled(False)
-            self._show_chip(msg, show_replay=False)
+            if news:
+                self._show_chip(msg, show_replay=False)
         else:
             self.server_online = False
             self.dot.set_color("#ef4444")
             self.run_btn.setEnabled(False)
-            self._show_chip(f"{msg}. Click GPU ▾ → Start GPU Server.", show_replay=False)
+            if news:
+                self._show_chip(f"{msg}. Click GPU ▾ → Start GPU Server.", show_replay=False)
 
     def _on_status_changed(self, state, msg):
-        if state == "working":
-            self._set_working_ui(True, msg)
-        elif state == "connecting":
+        self._set_working_ui(True, msg)
+        if state == "connecting":
             self.dot.set_color("#f59e0b")
-            self.live_label.setText(msg)
-        elif state == "offline":
-            self.dot.set_color("#ef4444")
-            self._set_working_ui(False)
-            self._show_chip(msg, show_replay=False)
 
     def _on_action_update(self, action_text, lat):
         if self.ctrl.working:
@@ -1104,10 +1076,12 @@ class FlashCUAPanel(QWidget):
             self.live_label.setText(f"{action_text}{suffix}")
 
     def _on_task_finished(self, status, text, replay):
-        self._set_working_ui(False)
         if replay:
             self.last_replay = replay
             self.act_replay.setEnabled(True)
+        if self.ctrl.working:  # (the next one has begun)
+            return
+        self._set_working_ui(False)
         if status in ("done", "answer"):
             self.dot.set_color("#22c55e")
             label = text or "Done."
@@ -1222,7 +1196,7 @@ class FlashCUAPanel(QWidget):
             self._show_chip(msg, show_replay=False)
 
     def _on_voice_sentence(self, text, ms, is_stop):
-        if is_stop and self.ctrl.working:
+        if is_stop:
             self.ctrl.stop_task("Stopped by voice")
             return
         if self.ctrl.working:
@@ -1250,7 +1224,7 @@ class FlashCUAPanel(QWidget):
         self._set_working_ui(True, status_label)
         if self.prev_wid:
             activate_window(self.prev_wid)
-        QTimer.singleShot(120, lambda: self.ctrl.start_task(task, self.effort))
+        self.ctrl.start_task(task, self.effort)
 
     def _open_replay(self):
         if self.last_replay and Path(self.last_replay).exists():
@@ -1259,6 +1233,8 @@ class FlashCUAPanel(QWidget):
     def _quit(self):
         self.voice.stop()
         self.ctrl.reset_session()
+        if self.ctrl.run:
+            self.ctrl.run.over.wait(2)  # (held keys are let go and the session is closed)
         self.tray.hide()
         QApplication.quit()
 
