@@ -51,6 +51,8 @@ class Hands:
         from Xlib.ext import xtest
         self.X, self.XK, self.xtest = X, XK, xtest
         self.desk, self.x = desk, xd.Display(desk.name)                                      # (a connection of its own: python-xlib is not for two threads)
+        a = self.x.intern_atom                                                                # XTest's pointer (always device 4) back to 1:1: a mouse speed set as a matrix on every pointer moves the clicks, too
+        self.x.xinput_change_device_property(4, a("Coordinate Transformation Matrix"), a("FLOAT"), X.PropModeReplace, (32, np.eye(3, dtype=np.float32).tobytes()))
         self.units, self.cmd, self.typing = (999.0, 999.0), cmd, typing_ms / 1e3
         self.q, self.epoch, self.lock = queue.Queue(), 0, threading.Lock()
         self.held_keys, self.held_mods, self.mouse_held = [], [], False

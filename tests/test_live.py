@@ -21,6 +21,8 @@ import wire
 
 
 class Tokenizer:
+    all_special_tokens = ()
+
     def encode(self, text, add_special_tokens=False):
         return list(text.encode())
 

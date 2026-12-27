@@ -255,22 +255,46 @@ def program(answer, over, one=False):
     return "".join(out) + (('"' if quoted else "") + "»" if over and inside and not first else ""), False      # (never left open: the app would wait for the rest and say nothing)
 
 
+class StockMedia:
+    """For a vLLM without live/vllm.patch: what this file takes from its vllm.multimodal.media.image. A delta's base is always the frame before, so only that one is kept."""
+    _frame_buffer = bytearray
+    last = None, None
+
+    class _RawRGBImage:
+        @staticmethod
+        def lazy(w, h, raw):
+            from PIL import Image
+            return Image.new("RGB", (w, h))
+
+    def _store_raw_frame(self, key, w, h, raw): self.last = key, raw
+
+    def _apply_frame_delta(self, key, w, h, payload):
+        import numpy as np
+        if key != self.last[0]: raise ValueError(f"no frame {key}")
+        tile, deflated = np.frombuffer(payload, "<u2", 2, 4).tolist(); rows, cols = h // tile, w // tile; k = 12 + (rows * cols + 7) // 8
+        changed = np.unpackbits(np.frombuffer(payload, np.uint8, k - 12, 12), count=rows * cols, bitorder="little").astype(bool).reshape(rows, cols)
+        out = bytearray(self.last[1]); tiles = np.frombuffer(out, np.uint8).reshape(rows, tile, cols, tile, 3).swapaxes(1, 2)
+        tiles[changed] = np.frombuffer(zlib.decompress(payload[k:]) if deflated else payload[k:], np.uint8).reshape(-1, tile, tile, 3)
+        return out
+
+
 class Frames:
     """Received frames as the engine's image items, without the image processor: every frame is the first one's item with other pixels."""
 
     def __init__(self, engine):
         from vllm.multimodal.media import image as mi
+        if not hasattr(mi, "_frame_buffer"): mi = StockMedia()
         vocab = engine.renderer.get_tokenizer().get_vocab(); self.engine, self.mi, self.items = engine, mi, {}; self.glimmer = "<|patch|>" in vocab     # Muse Glimmer 1.5: its own format and defaults
         self.inkling = "<|content_image|>" in vocab and "<|content_model_end_sampling|>" in vocab                                                 # Inkling 2: 40-pixel patches, one token each
         self.deepseek = "<｜deepseek_image｜>" in vocab                                                                                         # DeepSeek V4.1: 14-pixel ViT patches, 3x3 of them one token
-        self.raw = self.inkling or self.deepseek; self.geom = {}                                                                               # (frames whose pixels are converted here: kept as they came)
+        self.raw = self.inkling or self.deepseek or isinstance(mi, StockMedia); self.geom = {}                                                 # (frames whose pixels are converted here: kept as they came)
         if self.raw and torch.get_num_threads() > 4: torch.set_num_threads(4)                                                                 # (this process converts every frame; see patches())
 
     def template(self, w, h):
         """The processed form of a w x h screenshot: its item, and its tokens between <|vision_start|> and <|vision_end|>."""
         if (w, h) not in self.items:
             raw = self.mi._frame_buffer(w * h * 3); r = self.engine.renderer; t = r.get_tokenizer(); img = self.mi._RawRGBImage.lazy(w, h, raw)
-            ids = [t.convert_tokens_to_ids("<|content_image|>" if self.inkling else "<｜deepseek_image｜>")] if self.raw else t.encode("<|patch|>" if self.glimmer else "<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)     # (Muse Glimmer's own brackets the image; Inkling's marker is followed by its patches)
+            ids = [t.convert_tokens_to_ids("<|content_image|>" if self.inkling else "<｜deepseek_image｜>")] if self.inkling or self.deepseek else t.encode("<|patch|>" if self.glimmer else "<|vision_start|><|image_pad|><|vision_end|>", add_special_tokens=False)     # (Muse Glimmer's own brackets the image; Inkling's marker is followed by its patches)
             out = r._process_multimodal(ids, {"image": [img]}, {"image": [f"template-{w}x{h}"]}, None, skip_mm_cache=True)
             p = out["mm_placeholders"]["image"][0]; self.items[w, h] = (out["mm_kwargs"]["image"][0], list(out["prompt_token_ids"][p.offset:p.offset + p.length]), p)
             if self.deepseek: self.geom[w, h] = ds_geometry(w, h, *self.items[w, h][0]["vit_grid"].data.tolist(), self.items[w, h][0]["patches"].data.dtype)
@@ -280,7 +304,7 @@ class Frames:
         item, _, _ = self.template(w, h)
         if self.inkling: return type(item)({k: dataclasses.replace(e, data=self.patches(w, h, raw)) if k == "vision_pixels" else e for k, e in item.items()})
         if self.deepseek: return type(item)({k: dataclasses.replace(e, data=ds_patches(raw, w, h, *self.geom[w, h])) if k == "patches" else e for k, e in item.items()})
-        px = torch.frombuffer(raw, dtype=torch.uint8).view(item["pixel_values"].data.shape)
+        px = item["pixel_values"].data; px = qwen_patches(raw, w, h, px) if self.raw else torch.frombuffer(raw, dtype=torch.uint8).view(px.shape)
         return type(item)({k: dataclasses.replace(e, data=px) if k == "pixel_values" else e for k, e in item.items()})
 
     def patches(self, w, h, raw):
@@ -291,6 +315,12 @@ class Frames:
         if h % 40: out[rows - 1, :, h % 40:] = -1
         if w % 40: out[:, cols - 1, :, w % 40:] = -1
         return out.view(rows * cols, 40, 40, 3)
+
+
+def qwen_patches(raw, w, h, like):
+    """A frame as Qwen's own image processor gives it: 16-pixel patches, 2x2 of them together, each twice (its two time steps); still bytes, vLLM normalizes them on the GPU."""
+    px = torch.frombuffer(raw, dtype=like.dtype).view(h // 32, 2, 16, w // 32, 2, 16, 3).permute(0, 3, 1, 4, 6, 2, 5)
+    return px.unsqueeze(5).expand(-1, -1, -1, -1, -1, 2, -1, -1).reshape(like.shape)
 
 
 def ds_geometry(w, h, n_h, n_w, dtype):
@@ -507,7 +537,7 @@ class Session:
     def _see(self):
         if self.held is None: return
         f, raw = self.held; self.held = None
-        if "image_grid_thw" not in f.item: return                                         # (pre-encoding is Qwen's: its vision tower in the engine's own process)
+        if self.frames.raw or "image_grid_thw" not in f.item: return                      # (pre-encoding is Qwen's: its vision tower in the engine's own process)
         from vllm import rt_frame_hints as hints
         grid = f.item["image_grid_thw"].data.view(-1).tolist(); f.v = now(); hints.preencode_sender(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
 
@@ -592,7 +622,8 @@ class Session:
         from vllm.inputs.engine import mm_input
         from vllm.multimodal.inputs import MultiModalKwargsItems
         from vllm.sampling_params import RequestOutputKind, SamplingParams
-        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=not (self.frames.inkling or keep_special))      # (Inkling: its reply's parts are told apart by special tokens)
+        keep = self.frames.inkling or keep_special or self.ctx.mark in self.ctx.tok.all_special_tokens      # (special tokens that tell the reply's parts apart: Inkling's, and </think> in Qwen4's own tokenizer)
+        self.nreq += 1; sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA, skip_special_tokens=not keep, spaces_between_special_tokens=not keep)
         if at:
             items = [None if f.sent else f.item for _, f in at]; pl = [dataclasses.replace(self.frames.template(f.w, f.h)[2], offset=o) for o, f in at]
             p = mm_input(ids, MultiModalKwargsItems({"image": items}), {"image": [f.ident for _, f in at]}, {"image": pl})
