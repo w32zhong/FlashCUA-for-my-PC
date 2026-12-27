@@ -529,7 +529,8 @@ class LiveController:
                 replay = self._save_replay(run)
         except Exception:
             traceback.print_exc()
-        self.bridge.task_finished.emit(*run.result, replay)
+        if run is self.run:  # (else a newer one has taken its place in the window)
+            self.bridge.task_finished.emit(*run.result, replay)
 
     def _play(self, run, effort):
         """Pictures and sentences up, until the task has ended."""
@@ -594,6 +595,7 @@ class LiveController:
         time.sleep(0.15)
         try:
             self.desk.grab().save(run.dir / "final.png")
+            self.desk.local.mss.close()  # (this thread's own connection to X, which has room for 256)
         except Exception:
             pass
         run.saver.shutdown(wait=True)

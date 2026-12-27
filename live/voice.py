@@ -152,6 +152,7 @@ class VoiceListener:
             "vad_filter": True,
             "vad_parameters": {"min_silence_duration_ms": 300, "speech_pad_ms": 150},
             "no_speech_threshold": 0.6,
+            "hotwords": "停 stop",  # (short words are easily misheard, and these have to work)
         }
         if self.language:
             kwargs["language"] = self.language
